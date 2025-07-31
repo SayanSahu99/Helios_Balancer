@@ -6,7 +6,7 @@
  * - Round Robin Load Balancing
  * - Active Health Checks in a dedicated thread
  * - Automatic failover for unhealthy backends
- * - A simple thread-per-connection concurrency model
+ * - An event-driven I/O model with epoll and a fixed worker thread pool.
  *
  * How to Compile:
  * g++ -o helios_balancer helios_balancer.cpp -std=c++17 -pthread
@@ -17,6 +17,7 @@
  * Dependencies:
  * - A C++17 compliant compiler
  * - POSIX threads (`pthread`)
+ * - Linux `epoll`
  *
  * Configuration:
  * Create a file named `backends.conf` in the same directory.
@@ -38,8 +39,10 @@
 #include <fstream>
 #include <sstream>
 #include <optional>
-#include <memory>   // For std::shared_ptr and std::make_shared
-#include <cstring>  // For strlen
+#include <memory>
+#include <cstring>
+#include <queue>
+#include <condition_variable>
 
 // POSIX Headers
 #include <sys/socket.h>
@@ -47,6 +50,7 @@
 #include <arpa/inet.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <sys/epoll.h> // For epoll
 
 // --- Configuration and Data Structures ---
 
@@ -54,6 +58,7 @@ const int LISTENING_PORT = 8080;
 const int BUFFER_SIZE = 4096;
 const int HEALTH_CHECK_INTERVAL_S = 5;
 const int HEALTH_CHECK_TIMEOUT_MS = 1000;
+const int MAX_EPOLL_EVENTS = 128;
 
 // Represents a single backend server
 struct BackendServer {
@@ -107,13 +112,18 @@ public:
         std::shared_lock<std::shared_mutex> lock(backends_mutex);
         if (backends.empty()) return nullptr;
 
-        for (size_t i = 0; i < backends.size(); ++i) {
-            size_t idx = next_backend_idx.fetch_add(1) % backends.size();
-            if (backends[idx]->is_healthy.load()) {
-                return backends[idx];
+        // Create a temporary list of healthy backends to choose from
+        std::vector<std::shared_ptr<BackendServer>> healthy_backends;
+        for(const auto& backend : backends) {
+            if (backend->is_healthy.load()) {
+                healthy_backends.push_back(backend);
             }
         }
-        return nullptr; // No healthy backends available
+
+        if (healthy_backends.empty()) return nullptr;
+
+        size_t idx = next_backend_idx.fetch_add(1) % healthy_backends.size();
+        return healthy_backends[idx];
     }
 
 private:
@@ -126,7 +136,6 @@ private:
     // The main loop for the health check thread.
     void healthCheckLoop() {
         while (running) {
-            // std::cout << "Running health checks..." << std::endl;
             {
                 std::shared_lock<std::shared_mutex> lock(backends_mutex);
                 for (const auto& backend : backends) {
@@ -147,7 +156,6 @@ private:
         int sock = socket(AF_INET, SOCK_STREAM, 0);
         if (sock < 0) return false;
 
-        // Set a timeout for the connection attempt
         struct timeval timeout;
         timeout.tv_sec = HEALTH_CHECK_TIMEOUT_MS / 1000;
         timeout.tv_usec = (HEALTH_CHECK_TIMEOUT_MS % 1000) * 1000;
@@ -179,7 +187,7 @@ void shuttle_data(int source_fd, int dest_fd) {
     }
 }
 
-// Handles a single client connection.
+// Handles a single client connection. This logic is now executed by a worker thread.
 void handle_connection(int client_socket, LoadBalancer& lb) {
     std::shared_ptr<BackendServer> backend = lb.getNextBackend();
 
@@ -191,7 +199,7 @@ void handle_connection(int client_socket, LoadBalancer& lb) {
         return;
     }
 
-    std::cout << "Routing connection to " << backend->ip << ":" << backend->port << std::endl;
+    // std::cout << "Routing connection to " << backend->ip << ":" << backend->port << std::endl;
 
     int backend_socket = socket(AF_INET, SOCK_STREAM, 0);
     if (backend_socket < 0) {
@@ -206,15 +214,13 @@ void handle_connection(int client_socket, LoadBalancer& lb) {
     inet_pton(AF_INET, backend->ip.c_str(), &backend_addr.sin_addr);
 
     if (connect(backend_socket, (struct sockaddr*)&backend_addr, sizeof(backend_addr)) < 0) {
-        perror("Failed to connect to backend");
+        // perror("Failed to connect to backend");
         close(client_socket);
         close(backend_socket);
-        // Mark backend as unhealthy immediately for faster failover
         backend->is_healthy.store(false);
         return;
     }
 
-    // Use two threads to shuttle data in both directions simultaneously.
     std::thread client_to_backend(shuttle_data, client_socket, backend_socket);
     std::thread backend_to_client(shuttle_data, backend_socket, client_socket);
 
@@ -225,7 +231,25 @@ void handle_connection(int client_socket, LoadBalancer& lb) {
     close(backend_socket);
 }
 
-// --- Main Server ---
+// --- Worker Thread Pool and Main Server ---
+
+std::queue<int> client_queue;
+std::mutex queue_mutex;
+std::condition_variable queue_cond;
+
+void worker_loop(LoadBalancer& lb) {
+    while (true) {
+        int client_socket;
+        {
+            std::unique_lock<std::mutex> lock(queue_mutex);
+            queue_cond.wait(lock, [] { return !client_queue.empty(); });
+            client_socket = client_queue.front();
+            client_queue.pop();
+        }
+        handle_connection(client_socket, lb);
+    }
+}
+
 
 int main() {
     try {
@@ -238,7 +262,6 @@ int main() {
             return EXIT_FAILURE;
         }
 
-        // Allow reuse of the address to avoid "Address already in use" errors
         int opt = 1;
         if (setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt))) {
             perror("setsockopt failed");
@@ -257,30 +280,71 @@ int main() {
             return EXIT_FAILURE;
         }
 
-        if (listen(server_fd, 10) < 0) {
+        if (listen(server_fd, SOMAXCONN) < 0) {
             perror("Listen failed");
             close(server_fd);
             return EXIT_FAILURE;
         }
 
+        // --- Create Worker Thread Pool ---
+        unsigned int num_threads = std::thread::hardware_concurrency();
+        if (num_threads == 0) num_threads = 4; // Default to 4 if detection fails
+        std::vector<std::thread> worker_threads;
+        for (unsigned int i = 0; i < num_threads; ++i) {
+            worker_threads.emplace_back(worker_loop, std::ref(lb));
+        }
+        std::cout << "Launched " << num_threads << " worker threads." << std::endl;
+
+        // --- Event Loop with epoll ---
+        int epoll_fd = epoll_create1(0);
+        if (epoll_fd == -1) {
+            perror("epoll_create1 failed");
+            close(server_fd);
+            return EXIT_FAILURE;
+        }
+
+        epoll_event event{};
+        event.events = EPOLLIN;
+        event.data.fd = server_fd;
+        if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, server_fd, &event) == -1) {
+            perror("epoll_ctl failed");
+            close(server_fd);
+            close(epoll_fd);
+            return EXIT_FAILURE;
+        }
+
+        std::vector<epoll_event> events(MAX_EPOLL_EVENTS);
         std::cout << "Helios Balancer listening on port " << LISTENING_PORT << "..." << std::endl;
 
         while (true) {
-            sockaddr_in client_addr{};
-            socklen_t client_addr_len = sizeof(client_addr);
-            int client_socket = accept(server_fd, (struct sockaddr*)&client_addr, &client_addr_len);
-
-            if (client_socket < 0) {
-                perror("Accept failed");
-                continue;
+            int n = epoll_wait(epoll_fd, events.data(), MAX_EPOLL_EVENTS, -1);
+            for (int i = 0; i < n; ++i) {
+                if (events[i].data.fd == server_fd) {
+                    // New connection on the listening socket
+                    sockaddr_in client_addr{};
+                    socklen_t client_addr_len = sizeof(client_addr);
+                    int client_socket = accept(server_fd, (struct sockaddr*)&client_addr, &client_addr_len);
+                    if (client_socket < 0) {
+                        perror("Accept failed");
+                        continue;
+                    }
+                    
+                    // Add to the queue for a worker to handle
+                    {
+                        std::lock_guard<std::mutex> lock(queue_mutex);
+                        client_queue.push(client_socket);
+                    }
+                    queue_cond.notify_one();
+                }
             }
-
-            // Spawn a new thread for each client and detach it.
-            // The thread will manage its own lifecycle.
-            std::thread(handle_connection, client_socket, std::ref(lb)).detach();
         }
 
         close(server_fd);
+        close(epoll_fd);
+        for(auto& t : worker_threads) {
+            if (t.joinable()) t.join();
+        }
+
     } catch (const std::exception& e) {
         std::cerr << "Fatal Error: " << e.what() << std::endl;
         return EXIT_FAILURE;
