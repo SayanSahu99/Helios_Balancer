@@ -23,7 +23,7 @@ graph TD
     subgraph "Helios Balancer Process"
         subgraph "Main I/O Thread (The Reactor)"
             A[Listen on Port 8080] --> B{epoll_wait}
-            B -- "New Connection Event" --> C[accept()]
+            B -- "New Connection Event" --> C[accept]
             C --> D{Thread-Safe Work Queue}
         end
 
